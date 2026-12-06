@@ -22,6 +22,7 @@ struct ContentView: View {
 
 struct TodayView: View {
     @EnvironmentObject var store: HomeworkStore
+    @State private var target: LessonTarget?
 
     var body: some View {
         NavigationStack {
@@ -30,6 +31,7 @@ struct TodayView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Расписание")
+            .sheet(item: $target) { LessonDetailView(target: $0) }
         }
     }
 
@@ -57,7 +59,9 @@ struct TodayView: View {
                             return lesson.id == nextID ? .next : .normal
                         }()
                         LessonRow(lesson: lesson, phase: phase,
-                                  homework: store.pending(subject: lesson.subject, on: day.date))
+                                  homework: store.pending(subject: lesson.subject, on: day.date),
+                                  grade: store.grade(for: lesson, on: day.date))
+                            .onTapGesture { target = LessonTarget(lesson: lesson, date: day.date) }
                     }
                 }
             }
@@ -140,6 +144,7 @@ struct LessonRow: View {
     let lesson: Lesson
     let phase: LessonPhase
     let homework: [Homework]
+    var grade: Int? = nil
 
     var body: some View {
         let st = Schedule.style(lesson.subject)
@@ -164,6 +169,7 @@ struct LessonRow: View {
                             .background(st.color.opacity(0.15), in: Capsule())
                             .foregroundStyle(st.color)
                     }
+                    if let g = grade { GradeBadge(value: g) }
                 }
                 if phase == .current {
                     Text("Идёт сейчас").font(.caption.weight(.semibold)).foregroundStyle(.green)
@@ -181,6 +187,7 @@ struct LessonRow: View {
         .padding(12)
         .opacity(phase == .past ? 0.45 : 1)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(phase == .current ? Color.green : (phase == .next ? Color.blue.opacity(0.6) : .clear), lineWidth: 2)
@@ -192,6 +199,16 @@ struct LessonRow: View {
 
 struct WeekView: View {
     @EnvironmentObject var store: HomeworkStore
+    @State private var target: LessonTarget?
+
+    /// Дата выбранного дня в текущей неделе (Пн-Пт).
+    private func date(for weekday: Int) -> Date {
+        let cal = Calendar.current
+        let today = Date()
+        let wd = cal.component(.weekday, from: today)
+        let mondayOffset = wd == 1 ? -6 : 2 - wd
+        return cal.date(byAdding: .day, value: mondayOffset + (weekday - 2), to: today) ?? today
+    }
     @State private var selected: Int = {
         let wd = Calendar.current.component(.weekday, from: Date())
         return (2...6).contains(wd) ? wd : 2
@@ -210,13 +227,16 @@ struct WeekView: View {
 
                     ForEach(Schedule.week[selected] ?? []) { lesson in
                         LessonRow(lesson: lesson, phase: .normal,
-                                  homework: store.pending(subject: lesson.subject, weekday: selected))
+                                  homework: store.pending(subject: lesson.subject, weekday: selected),
+                                  grade: store.grade(for: lesson, on: date(for: selected)))
+                            .onTapGesture { target = LessonTarget(lesson: lesson, date: date(for: selected)) }
                     }
                 }
                 .padding(16)
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle(Schedule.dayNames[selected] ?? "Неделя")
+            .sheet(item: $target) { LessonDetailView(target: $0) }
         }
     }
 }
@@ -346,5 +366,121 @@ struct AddHomeworkView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Оценка и задание по уроку
+
+struct GradeBadge: View {
+    let value: Int
+
+    static func color(_ v: Int) -> Color {
+        switch v {
+        case 5: return .green
+        case 4: return .teal
+        case 3: return .orange
+        default: return .red
+        }
+    }
+
+    var body: some View {
+        Text("\(value)")
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 26, height: 26)
+            .background(GradeBadge.color(value), in: Circle())
+    }
+}
+
+struct LessonTarget: Identifiable {
+    let lesson: Lesson
+    let date: Date
+    var id: String { "\(lesson.id)-\(Int(Calendar.current.startOfDay(for: date).timeIntervalSince1970))" }
+}
+
+struct LessonDetailView: View {
+    @EnvironmentObject var store: HomeworkStore
+    @Environment(\.dismiss) private var dismiss
+
+    let target: LessonTarget
+    @State private var text = ""
+    @State private var due: Date
+
+    init(target: LessonTarget) {
+        self.target = target
+        _due = State(initialValue: Schedule.nextDate(for: target.lesson.subject, after: target.date))
+    }
+
+    private var current: Int? { store.grade(for: target.lesson, on: target.date) }
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var existing: [Homework] {
+        store.items.filter { !$0.done && $0.subject == target.lesson.subject }.sorted { $0.due < $1.due }
+    }
+
+    private var dateText: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.dateFormat = "EEEE, d MMMM"
+        return f.string(from: target.date)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Оценка") {
+                    HStack(spacing: 12) {
+                        ForEach([2, 3, 4, 5], id: \.self) { v in
+                            let selected = current == v
+                            Button {
+                                store.setGrade(v, for: target.lesson, on: target.date)
+                            } label: {
+                                Text("\(v)")
+                                    .font(.title2.weight(.bold))
+                                    .frame(maxWidth: .infinity, minHeight: 52)
+                                    .foregroundStyle(selected ? .white : GradeBadge.color(v))
+                                    .background(selected ? GradeBadge.color(v) : GradeBadge.color(v).opacity(0.15),
+                                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Задали на дом") {
+                    TextField("Например, №245, стр. 60", text: $text, axis: .vertical)
+                        .lineLimit(2...5)
+                    DatePicker("Срок", selection: $due, displayedComponents: .date)
+                        .environment(\.locale, Locale(identifier: "ru_RU"))
+                    Button {
+                        store.add(Homework(subject: target.lesson.subject, text: trimmed, due: due))
+                        text = ""
+                    } label: {
+                        Label("Добавить задание", systemImage: "plus.circle.fill")
+                    }
+                    .disabled(trimmed.isEmpty)
+                }
+
+                if !existing.isEmpty {
+                    Section("Уже записано по предмету") {
+                        ForEach(existing) { HomeworkRow(hw: $0) }
+                    }
+                }
+            }
+            .navigationTitle(target.lesson.subject)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Text(dateText.capitalized)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+            }
+        }
+        .presentationDetents([.large])
     }
 }
